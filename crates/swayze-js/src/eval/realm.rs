@@ -45,6 +45,9 @@ use super::{
 #[cfg(test)]
 #[path = "realm/abrupt_tests.rs"]
 mod abrupt_tests;
+// The numeric kernel has no guest entry point until the global-object work lands.
+#[cfg(test)]
+mod math;
 mod object_heap;
 #[cfg(test)]
 #[path = "realm/property_tests.rs"]

@@ -1109,6 +1109,8 @@ impl Reserved<'_> {
 }
 
 #[cfg(test)]
+mod array_plan;
+#[cfg(test)]
 mod error_tests;
 
 #[cfg(test)]

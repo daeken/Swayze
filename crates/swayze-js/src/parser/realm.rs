@@ -9,11 +9,11 @@ use crate::{
 };
 
 use super::{
-    AccessKind, ActiveStatement, AfterExpression, BindingPolicy, CatchBinding, CatchSlot,
-    DirectReference, DotName, Error, ExpressionEnd, ExpressionInput, ExpressionResume, Follow,
-    Instruction, Limit, Limits, Operator, ParseAction, ParseErrorType, ParseOwner, Parser, Pending,
-    QuotedDecimalEscape, RealmParseLimit, Span, StatementFrame, StatementKind, Token, TokenKind,
-    TokenPosition, UNPATCHED, WriteAccess, new_parser, try_push,
+    AccessKind, ActiveStatement, AfterExpression, BindingPolicy, COMPUTED_SITE, CatchBinding,
+    CatchSlot, DirectReference, DotName, Error, ExpressionEnd, ExpressionInput, ExpressionResume,
+    Follow, Instruction, Limit, Limits, Operator, ParseAction, ParseErrorType, ParseOwner, Parser,
+    Pending, QuotedDecimalEscape, RealmParseLimit, Span, StatementFrame, StatementKind, Token,
+    TokenKind, TokenPosition, UNPATCHED, WriteAccess, is_computed_site, new_parser, try_push,
 };
 
 // Shared source, cursor, fuel, literal and dot pools, access numbering and
@@ -609,23 +609,55 @@ impl Parser<'_> {
         Ok(site)
     }
 
-    pub(super) fn patch_dot(
+    pub(super) fn record_computed(&mut self, open: Span) -> Result<u16, Error> {
+        debug_assert!(self.lexer.policy == BindingPolicy::Realm);
+        let sites = self.dot.sites.len();
+        if sites == MAX_DOT_SITES {
+            return Err(Error::realm_limit(open, RealmParseLimit::DotSites));
+        }
+        let frontier = self.dot.keys.len() as u16;
+        let occurrence = DotOccurrence {
+            owner: self
+                .function
+                .as_ref()
+                .map_or(DOT_ROOT, |function| function.body),
+            key_start: frontier,
+            key_end: frontier,
+            dot_start: u32::try_from(open.start)
+                .map_err(|_| Error::limit(open, Limit::SourceBytes))?,
+            dot_end: u32::try_from(open.end).map_err(|_| Error::limit(open, Limit::SourceBytes))?,
+        };
+        self.lexer.charge(1, open)?;
+        grow_parse_pool(&mut self.lexer, &mut self.dot.sites, sites + 1, open)?;
+        self.dot.sites.push(occurrence);
+        Ok(COMPUTED_SITE | sites as u16)
+    }
+
+    pub(super) fn patch_property(
         &mut self,
         site: u16,
         instruction: usize,
         replacement: Instruction,
         span: Span,
     ) -> Result<(), Error> {
+        let get = if is_computed_site(site) {
+            Instruction::GetComputed(site)
+        } else {
+            Instruction::GetDot(site)
+        };
         if self.stack_depth != 0
             && self.instructions.len().checked_sub(1) == Some(instruction)
-            && self.instructions[instruction] == Instruction::GetDot(site)
+            && self.instructions[instruction] == get
         {
             // Retain the Get's emission charge and ordinal, including when a
             // group closes without having emitted any converting instructions.
             self.instructions[instruction] = replacement;
             Ok(())
         } else {
-            Err(Error::malformed(span, "invalid terminal dot reference"))
+            Err(Error::malformed(
+                span,
+                "invalid terminal property reference",
+            ))
         }
     }
 
@@ -1582,7 +1614,7 @@ mod dot_lowering_tests {
     fn unsupported_suffixes_fail_in_the_right_grammar_and_legacy_is_unchanged() {
         for source in [
             "f.;",
-            "f[0];",
+            "f[0;",
             "f?.x;",
             "f?.();",
             "f.x++;",
@@ -1616,7 +1648,12 @@ mod dot_lowering_tests {
             [String(_), StringLength]
         ));
         assert!(legacy.dot.keys.is_empty() && legacy.dot.sites.is_empty());
-        for (source, start) in [("f.if;", 1), ("f. /* gap */ if;", 1), ("f.length.x;", 8)] {
+        for (source, start) in [
+            ("f.if;", 1),
+            ("f. /* gap */ if;", 1),
+            ("f.length.x;", 8),
+            ("f[0];", 1),
+        ] {
             let err = new_parser(source, Limits::default(), BindingPolicy::Legacy)
                 .unwrap()
                 .parse(false)

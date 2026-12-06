@@ -546,10 +546,15 @@ pub(super) fn validate<E: From<EvalError>>(
             let absolute = usize::from(shape[p].height)
                 .checked_sub(1)
                 .ok_or_else(bad)?;
-            (
-                absolute,
-                absolute + usize::from(matches!(ops[p], PrepareDotCall(_))),
-            )
+            // Physical height at either computed opener drops by one.
+            // FormComputed leaves its key one below the anchor; a prepared
+            // call instead puts its callee at the anchor, below its floor.
+            match ops[p] {
+                FormDot(_) | FormComputed(_) => (absolute, absolute),
+                PrepareDotCall(_) => (absolute, absolute + 1),
+                PrepareComputedCall(_) => (absolute.checked_sub(1).ok_or_else(bad)?, absolute),
+                _ => return Err(bad()),
+            }
         } else {
             (0, 0)
         };
@@ -560,8 +565,10 @@ pub(super) fn validate<E: From<EvalError>>(
                 + push)
         };
         let packet_out = match op {
-            FormDot(_) | PrepareDotCall(_) => next as u16,
-            PutDot(_) => shape[p.ok_or_else(bad)?].packet,
+            FormDot(_) | PrepareDotCall(_) | FormComputed(_) | PrepareComputedCall(_) => {
+                next as u16
+            }
+            PutDot(_) | PutComputed(_) => shape[p.ok_or_else(bad)?].packet,
             Call { member, .. } if member != BARE_CALL => shape[p.ok_or_else(bad)?].packet,
             _ => row.packet,
         };
@@ -697,11 +704,17 @@ pub(super) fn validate<E: From<EvalError>>(
                 };
                 edge(&mut shape, next, row.arm, h, false)?;
             }
-            PutDot(_) => {
+            PutDot(_) | PutComputed(_) => {
                 if h != anchor + 1 {
                     return Err(bad());
                 }
-                edge(&mut shape, next, row.arm, h, false)?;
+                edge(
+                    &mut shape,
+                    next,
+                    row.arm,
+                    h - usize::from(matches!(op, PutComputed(_))),
+                    false,
+                )?;
             }
             _ => {
                 let (pop, push) = match op {
@@ -737,6 +750,7 @@ pub(super) fn validate<E: From<EvalError>>(
                     | BitwiseNot
                     | Void
                     | Typeof => (1, 1),
+                    FormComputed(_) | PrepareComputedCall(_) | GetComputed(_) => (2, 1),
                     TemplateAppend(_) | UpdateNumber(_) | Add | Subtract | Multiply | Divide
                     | Remainder | Exponentiate | BitwiseAnd | BitwiseXor | BitwiseOr
                     | ShiftLeft | ShiftRight | ShiftRightUnsigned | LooseEqual | LooseNotEqual

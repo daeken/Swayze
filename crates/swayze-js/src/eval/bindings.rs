@@ -26,7 +26,7 @@ pub(super) struct DotSite {
 }
 
 pub(super) trait Properties {
-    type Error;
+    type Error: From<EvalError>;
 
     // Pure metadata check (index, owner, key range, span and definition mode).
     fn dot_metadata(
@@ -48,6 +48,25 @@ pub(super) trait Properties {
         rhs: Operand,
         source: TransientStrings<'_>,
     ) -> Result<(), Self::Error>;
+    fn get_computed(
+        &mut self,
+        _: DotSite,
+        _: Operand,
+        _: Operand,
+        _: TransientStrings<'_>,
+    ) -> Result<Operand, Self::Error> {
+        Err(EvalError::InvalidScript.into())
+    }
+    fn put_computed(
+        &mut self,
+        _: DotSite,
+        _: Operand,
+        _: Operand,
+        _: Operand,
+        _: TransientStrings<'_>,
+    ) -> Result<(), Self::Error> {
+        Err(EvalError::InvalidScript.into())
+    }
 }
 
 // The dispatcher and all operand, control, and slot checks remain shared.

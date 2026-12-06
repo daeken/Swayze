@@ -384,8 +384,8 @@ The Realm accepts chained `base.key` reads, simple `base.key = value` writes,
 and `base.key(args)` calls. Dot keys are raw ASCII IdentifierNames (letters,
 `_` or `$` initially, also digits thereafter), including keywords. Trivia is
 allowed around the dot; existing numeric-literal adjacency rules still apply.
-Computed keys, escaped or non-ASCII keys, compound/logical field assignments,
-field updates, object literals, `new`, and `this` remain outside this slice.
+Escaped or non-ASCII dot names, compound/logical field assignments, field
+updates, object literals, `new`, and `this` remain outside this slice.
 For example, given `function f(x){ return x; }`,
 `f.prototype.constructor(3)` calls `f` and yields `3` within the Script.
 
@@ -439,6 +439,49 @@ with a primitive-receiver fault. Objects and callables are truthy, compare by
 identity to others of the same kind, and report `typeof` `"object"` or
 `"function"`. Operations requiring object-to-primitive conversion stop rather
 than guessing a value; unsupported callable conversion keeps its own fault.
+
+### Computed property references (Realm only)
+
+Chained `base[key]`, simple `base[key] = rhs`, and member `base[key](args)`
+access existing heap objects and functions through the same descriptors and
+prototype chains as dot. The base expression runs first, then the key
+expression. Get checks a nullish base before converting the key, and member
+Get captures both the callee and the original receiver before arguments.
+Callability is checked after the arguments. Simple assignment parks the raw
+base and key, runs the RHS, then checks the base, converts the original key,
+and looks up the current descriptor. The successful expression yields the
+original RHS. Nullish access throws `TypeError`; an exception in the key
+expression (or, for Put, the RHS) wins over this check. Parentheses preserve a
+direct reference; comma and other value-producing operators do not.
+
+ToPropertyKey accepts exact UTF-16 Strings (including empty, NUL and lone
+surrogates), ECMAScript-formatted Numbers, Booleans, `null`, and `undefined`.
+A 257-unit key stops with `ComputedKeyLimitExceeded`; the limit is 256 UTF-16
+units, not a byte or scalar count. Object/function keys stop with
+`ObjectKeyConversion`, not a fake primitive conversion or a language throw.
+Non-nullish primitive bases, including computed String `length`, stop with
+`PrimitiveReceiver`; dot behavior is unchanged. This adds no arrays,
+literals, Symbols, optional syntax, boxing, or `this` expression.
+
+The shared 4,096 occurrence budget uses a disjoint computed tag on the site
+ordinal. The bare-call sentinel is not a member ordinal. A computed site's
+empty metadata range marks the static key-pool frontier, not the actual key;
+its own empty runtime key is a real descriptor row with zero retained units.
+GET/PUT/CALL use authenticated root or retained body ownership and the `[` span.
+Computed streams use all-edge height and packet-floor validation, including
+unreachable code. Dot-only validation and debits are unchanged. Pending Put
+parks the key in a physical slot immediately below the packet floor. A
+prepared member call parks only the resolved callee at its anchor and holds
+the raw receiver in the packet. These slots and the usual packet debits are
+included in the live-slot and work checks. Callees cannot consume packets
+below their frame mark; return and exceptional unwind restore the saved
+packet and slot boundaries.
+
+Conversion snapshots String units before access to mutable backing. It costs
+one property-work credit plus the unit count (Number rendering uses a fixed
+bounded debit). Descriptor work, row limits, copied units and allocator
+requests use the same transaction as dot. Failed writes publish neither the
+row nor key/value storage, and do not roll back prior RHS effects.
 
 ### Lifetime, work, and backing
 

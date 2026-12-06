@@ -45,6 +45,10 @@ use super::{
 #[cfg(test)]
 #[path = "realm/abrupt_tests.rs"]
 mod abrupt_tests;
+mod computed;
+#[cfg(test)]
+#[path = "realm/computed_tests.rs"]
+mod computed_tests;
 mod object_heap;
 #[cfg(test)]
 #[path = "realm/property_tests.rs"]
@@ -64,8 +68,9 @@ pub(crate) const MAX_DOT_KEY_UNITS: usize = 256;
 pub(crate) const MAX_DOT_CODE_UNITS: usize = 16 * 1024;
 pub(crate) const DOT_ROOT: u16 = u16::MAX;
 
-// Shared with Realm lowering. A dot instruction's index selects exactly one
-// occurrence, independently of the identifier/binding access table.
+// Shared property occurrence pool, independent of binding sites. Nonempty
+// ranges are static dot keys; an empty range at the frontier describes a
+// computed site (not its runtime key, which can itself be an empty String).
 #[derive(Clone, Copy)]
 pub(crate) struct DotOccurrence {
     pub(crate) owner: u16, // DOT_ROOT or the actual body index
@@ -86,7 +91,9 @@ pub(crate) struct DotCode {
 
 impl DotCode {
     fn occurrence(&self, owner: u16, index: u16) -> Option<(&[u16], Span)> {
-        let site = self.sites.get(usize::from(index))?;
+        let site = self
+            .sites
+            .get(usize::from(index & !parser::COMPUTED_SITE))?;
         if site.owner != owner
             || site.dot_end.checked_sub(site.dot_start) != Some(1)
             || site.dot_end > self.source_len
@@ -96,7 +103,7 @@ impl DotCode {
         let key = self
             .keys
             .get(usize::from(site.key_start)..usize::from(site.key_end))?;
-        if key.is_empty() || key.len() > MAX_DOT_KEY_UNITS {
+        if key.is_empty() != parser::is_computed_site(index) || key.len() > MAX_DOT_KEY_UNITS {
             return None;
         }
         Some((
@@ -119,10 +126,16 @@ impl DotCode {
             if site.owner != DOT_ROOT && usize::from(site.owner) >= bodies {
                 return Err(InvalidScript);
             }
+            let tag = if site.key_start == site.key_end {
+                parser::COMPUTED_SITE
+            } else {
+                0
+            };
             let (key, _) = self
-                .occurrence(site.owner, index as u16)
+                .occurrence(site.owner, index as u16 | tag)
                 .ok_or(InvalidScript)?;
-            if usize::from(site.key_start) != frontier || !identifier_name(key) {
+            if usize::from(site.key_start) != frontier || (!key.is_empty() && !identifier_name(key))
+            {
                 return Err(InvalidScript);
             }
             frontier = usize::from(site.key_end);
@@ -214,12 +227,32 @@ fn reject_catch_alias(op: Instruction, sites: &[Site]) -> Result<(), Instantiate
     Ok(())
 }
 
+// Computed references also require exact physical stack heights at every
+// edge, even in code with no catch regions. Dot-only admission is unchanged.
+fn needs_guarded_validation(op: Instruction) -> bool {
+    abrupt::guarded(op)
+        || match op {
+            Instruction::GetComputed(_)
+            | Instruction::FormComputed(_)
+            | Instruction::PutComputed(_)
+            | Instruction::PrepareComputedCall(_) => true,
+            Instruction::Call { member, .. } => {
+                member != super::BARE_CALL && parser::is_computed_site(member)
+            }
+            _ => false,
+        }
+}
+
 fn property_op(op: Instruction) -> bool {
     match op {
         Instruction::GetDot(_)
         | Instruction::FormDot(_)
         | Instruction::PutDot(_)
         | Instruction::PrepareDotCall(_) => true,
+        Instruction::GetComputed(_)
+        | Instruction::FormComputed(_)
+        | Instruction::PutComputed(_)
+        | Instruction::PrepareComputedCall(_) => true,
         Instruction::Call { member, .. } => member != super::BARE_CALL,
         _ => false,
     }
@@ -491,6 +524,10 @@ pub enum EngineFault {
     },
     UnsupportedObjectConversion,
     PropertyWorkLimitExceeded,
+    /// A computed property key exceeds 256 UTF-16 code units.
+    ComputedKeyLimitExceeded {
+        span: Span,
+    },
     FunctionShapeLimitExceeded,
     PropertyLimitExceeded {
         span: Span,
@@ -513,6 +550,8 @@ pub enum EngineFault {
 #[non_exhaustive]
 pub enum PropertyFault {
     PrimitiveReceiver,
+    /// ToPropertyKey would require object-to-primitive conversion.
+    ObjectKeyConversion,
     Builtin,
     RestrictedAccessor,
     AnnexB,
@@ -849,7 +888,7 @@ impl Artifact {
             let mut has_dot = false;
             let mut guarded = false;
             for &op in &body.instructions {
-                guarded |= abrupt::guarded(op);
+                guarded |= needs_guarded_validation(op);
                 if has_catch {
                     reject_catch_alias(op, &code.sites)?;
                 }
@@ -899,7 +938,7 @@ impl Artifact {
         let mut root_has_dot = false;
         let mut root_guarded = false;
         for &op in &code.instructions {
-            root_guarded |= abrupt::guarded(op);
+            root_guarded |= needs_guarded_validation(op);
             if has_catch {
                 reject_catch_alias(op, &code.sites)?;
             }
@@ -1395,7 +1434,7 @@ impl Realm {
             let mut has_creator = false;
             let mut guarded = false;
             for &op in &code.instructions {
-                guarded |= abrupt::guarded(op);
+                guarded |= needs_guarded_validation(op);
                 has_creator |= matches!(op, Instruction::CreateFunction(_));
                 if has_catch {
                     reject_catch_alias(op, &code.sites)?;
@@ -2207,7 +2246,68 @@ impl Properties for Execution<'_, '_> {
             return Ok(Operand::Scalar(Value::Number(units.len() as f64)));
         };
         // `key` borrows immutable compiled/retained code, not the Realm heap.
+        self.get_property(site, object, key, self.property_work)
+    }
+
+    fn put_dot(
+        &mut self,
+        site: DotSite,
+        receiver: Operand,
+        rhs: Operand,
+        source: TransientStrings<'_>,
+    ) -> Result<(), Stop> {
+        self.put_dot_with(
+            site,
+            receiver,
+            rhs,
+            source,
+            |edit| edit.reserve(),
+            |plan| plan.reserve(),
+        )
+    }
+
+    fn get_computed(
+        &mut self,
+        site: DotSite,
+        receiver: Operand,
+        key: Operand,
+        source: TransientStrings<'_>,
+    ) -> Result<Operand, Stop> {
+        let object = self.computed_receiver(site, receiver)?;
+        let mut storage = [0; MAX_DOT_KEY_UNITS];
         let mut work = self.property_work;
+        let key = self.computed_key(site, key, source, &mut storage, &mut work)?;
+        self.get_property(site, object, key, work)
+    }
+
+    fn put_computed(
+        &mut self,
+        site: DotSite,
+        receiver: Operand,
+        key: Operand,
+        rhs: Operand,
+        source: TransientStrings<'_>,
+    ) -> Result<(), Stop> {
+        self.put_computed_with(
+            site,
+            receiver,
+            key,
+            rhs,
+            source,
+            |edit| edit.reserve(),
+            |plan| plan.reserve(),
+        )
+    }
+}
+
+impl Execution<'_, '_> {
+    fn get_property(
+        &mut self,
+        site: DotSite,
+        object: ObjectId,
+        key: &[u16],
+        mut work: Work,
+    ) -> Result<Operand, Stop> {
         let lookup = self
             .heap
             .lookup(object, key, self.retained_units(), &mut work)
@@ -2240,26 +2340,6 @@ impl Properties for Execution<'_, '_> {
             )),
         }
     }
-
-    fn put_dot(
-        &mut self,
-        site: DotSite,
-        receiver: Operand,
-        rhs: Operand,
-        source: TransientStrings<'_>,
-    ) -> Result<(), Stop> {
-        self.put_dot_with(
-            site,
-            receiver,
-            rhs,
-            source,
-            |edit| edit.reserve(),
-            |plan| plan.reserve(),
-        )
-    }
-}
-
-impl Execution<'_, '_> {
     // Reached only once unwind planning has authenticated a value consumer.
     fn materialize_error(
         &mut self,
@@ -2311,7 +2391,36 @@ impl Execution<'_, '_> {
             primitive_dot(receiver, key, site.span)?;
             return false_set(site);
         };
-        let mut work = self.property_work;
+        self.put_property_with(
+            site,
+            object,
+            key,
+            rhs,
+            source,
+            self.property_work,
+            reserve_row,
+            reserve_append,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)] // Both reservation hooks are injected for atomicity tests.
+    fn put_property_with(
+        &mut self,
+        site: DotSite,
+        object: ObjectId,
+        key: &[u16],
+        rhs: Operand,
+        source: TransientStrings<'_>,
+        mut work: Work,
+        reserve_row: impl for<'a> FnOnce(
+            object_heap::RowEdit<'a>,
+        )
+            -> Result<object_heap::ReservedEdit<'a>, InstantiateError>,
+        reserve_append: impl for<'a, 's> FnOnce(
+            arena_append::AppendPlan<'a, 's>,
+        )
+            -> Result<arena_append::ReservedAppend<'a, 's>, Stop>,
+    ) -> Result<(), Stop> {
         let fail = |error| property_stop(error, site.span);
         let lookup = self
             .heap
@@ -2346,6 +2455,7 @@ impl Execution<'_, '_> {
         self.object_receiver(rhs)?;
         let escape = Escape::check(rhs, source, self.realm.strings.units())?;
         let edit = self.heap.edit(object, lookup).map_err(fail)?;
+        let insert_empty = edit.inserts() && key.is_empty();
         let key = if edit.inserts() { key } else { &[] };
         work.charge(edit.work() + key.len() + escape.units().len())
             .map_err(fail)?;
@@ -2359,7 +2469,12 @@ impl Execution<'_, '_> {
             .plan(key, escape.units(), &mut self.copied, site.span)?;
         let row = reserve_row(edit).map_err(fail)?;
         let [key, value] = reserve_append(append)?.publish();
-        row.publish(key, escape.finish(value));
+        let value = escape.finish(value);
+        if insert_empty {
+            row.publish_empty(value);
+        } else {
+            row.publish(key, value);
+        }
         self.property_work = work;
         self.heap_requests = requests;
         Ok(())

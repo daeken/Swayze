@@ -3,8 +3,8 @@ use std::{cmp::Ordering, fmt};
 use crate::{
     CompletionScript, Script,
     parser::{
-        BARE_CALL, BindingKind, ExitStack, Instruction, PreparedScript, ShortCircuitCondition,
-        Update, UpdateResult,
+        BARE_CALL, BindingKind, COMPUTED_SITE, ExitStack, Instruction, PreparedScript,
+        ShortCircuitCondition, Update, UpdateResult, is_computed_site,
     },
 };
 
@@ -642,7 +642,8 @@ impl Packets {
         };
         let anchor = usize::from(packet.anchor);
         let floor = anchor + usize::from(packet.kind == PacketKind::PreparedCall);
-        if anchor < temps || floor > len {
+        let parked = packet.kind == PacketKind::Form && is_computed_site(packet.site);
+        if anchor < temps + usize::from(parked) || floor > len {
             return Err(EvalError::InvalidScript);
         }
         Ok(floor)
@@ -703,8 +704,12 @@ fn check_live_slots(
     Ok(operands)
 }
 
-fn check_dot_index(site: u16) -> Result<(), EvalError> {
-    if usize::from(site) >= MAX_DOT_SITES {
+const _: () = assert!(MAX_DOT_SITES < COMPUTED_SITE as usize);
+
+fn check_property_index(site: u16) -> Result<(), EvalError> {
+    // Removing only the discriminator rejects reserved bits, out-of-range
+    // ordinals and BARE_CALL; neither member namespace aliases the sentinel.
+    if usize::from(site & !COMPUTED_SITE) >= MAX_DOT_SITES {
         return Err(EvalError::InvalidScript);
     }
     Ok(())
@@ -715,7 +720,7 @@ fn authenticate_dot<E: From<EvalError>>(
     owner: Option<realm::FunctionOrigin>,
     index: u16,
 ) -> Result<DotSite, E> {
-    check_dot_index(index)?;
+    check_property_index(index)?;
     let (span, mode) = properties.dot_metadata(owner, index)?;
     if span.start >= span.end {
         return Err(EvalError::InvalidScript.into());
@@ -812,19 +817,33 @@ fn packet_shape<E: From<EvalError>>(
     check_site: &mut impl FnMut(u16) -> Result<(), E>,
 ) -> Result<u16, E> {
     let op = ops[at];
-    let index = match op {
+    let (index, computed) = match op {
         Instruction::GetDot(site)
         | Instruction::FormDot(site)
         | Instruction::PutDot(site)
-        | Instruction::PrepareDotCall(site) => site,
-        Instruction::Call { member, .. } if member != BARE_CALL => member,
+        | Instruction::PrepareDotCall(site) => (site, false),
+        Instruction::GetComputed(site)
+        | Instruction::FormComputed(site)
+        | Instruction::PutComputed(site)
+        | Instruction::PrepareComputedCall(site) => (site, true),
+        Instruction::Call { member, .. } if member != BARE_CALL => {
+            (member, is_computed_site(member))
+        }
         _ => return Ok(signature),
     };
-    check_dot_index(index)?;
+    check_property_index(index)?;
+    if is_computed_site(index) != computed {
+        return Err(EvalError::InvalidScript.into());
+    }
     check_site(index)?;
     let expected = match op {
-        Instruction::FormDot(_) | Instruction::PrepareDotCall(_) => return Ok((at + 1) as u16),
+        Instruction::FormDot(_)
+        | Instruction::PrepareDotCall(_)
+        | Instruction::FormComputed(_)
+        | Instruction::PrepareComputedCall(_) => return Ok((at + 1) as u16),
         Instruction::PutDot(_) => Instruction::FormDot(index),
+        Instruction::PutComputed(_) => Instruction::FormComputed(index),
+        Instruction::Call { .. } if computed => Instruction::PrepareComputedCall(index),
         Instruction::Call { .. } => Instruction::PrepareDotCall(index),
         _ => return Ok(signature),
     };
@@ -875,9 +894,14 @@ fn validate_property_shape<E: From<EvalError>>(
         let next = at + 1;
         let incoming = before[at];
         let outgoing = match op {
-            Instruction::FormDot(_) | Instruction::PrepareDotCall(_) => next as u16,
+            Instruction::FormDot(_)
+            | Instruction::PrepareDotCall(_)
+            | Instruction::FormComputed(_)
+            | Instruction::PrepareComputedCall(_) => next as u16,
             // Pass one proved these consumers match an existing opener.
-            Instruction::PutDot(_) => before[usize::from(incoming) - 1],
+            Instruction::PutDot(_) | Instruction::PutComputed(_) => {
+                before[usize::from(incoming) - 1]
+            }
             Instruction::Call { member, .. } if member != BARE_CALL => {
                 before[usize::from(incoming) - 1]
             }
@@ -1064,6 +1088,9 @@ fn dispatch<'code, B: Bindings>(
                     if B::CALLS =>
                 {
                     let captured = *stack.last().ok_or(EvalError::InvalidScript)?;
+                    if is_computed_site(site) {
+                        return Err(EvalError::InvalidScript.into());
+                    }
                     let properties = bindings.properties().ok_or(EvalError::InvalidScript)?;
                     let checked = authenticate_dot(properties, body, site)?;
                     if matches!(op, Instruction::GetDot(_)) {
@@ -1095,12 +1122,83 @@ fn dispatch<'code, B: Bindings>(
                     }
                 }
                 Instruction::PutDot(site) if B::CALLS => {
+                    if is_computed_site(site) {
+                        return Err(EvalError::InvalidScript.into());
+                    }
                     let rhs = *stack.last().ok_or(EvalError::InvalidScript)?;
                     let anchor = stack.slots.len() - 1;
                     let packet = packets.matching(fence, PacketKind::Form, site, anchor)?;
                     let properties = bindings.properties().ok_or(EvalError::InvalidScript)?;
                     let checked = authenticate_dot(properties, body, site)?;
                     properties.put_dot(checked, packet.captured, rhs, source)?;
+                    packets.rows.pop();
+                }
+                Instruction::GetComputed(site)
+                | Instruction::FormComputed(site)
+                | Instruction::PrepareComputedCall(site)
+                    if B::CALLS =>
+                {
+                    let [.., captured, key] = *stack.as_slice() else {
+                        return Err(EvalError::InvalidScript.into());
+                    };
+                    if !is_computed_site(site) {
+                        return Err(EvalError::InvalidScript.into());
+                    }
+                    let properties = bindings.properties().ok_or(EvalError::InvalidScript)?;
+                    let checked = authenticate_dot(properties, body, site)?;
+                    let base = stack.slots.len() - 2;
+                    if matches!(op, Instruction::GetComputed(_)) {
+                        let value = properties.get_computed(checked, captured, key, source)?;
+                        stack.slots[base] = value;
+                    } else {
+                        packets.reserve_push(
+                            temps,
+                            max_operands,
+                            receivers + regions.len(),
+                            properties,
+                        )?;
+                        let (anchor, kind, parked) = if matches!(op, Instruction::FormComputed(_)) {
+                            // The raw key stays below the new floor in its
+                            // original frame. Do not convert it before RHS.
+                            (base + 1, PacketKind::Form, key)
+                        } else {
+                            let callee = properties.get_computed(checked, captured, key, source)?;
+                            (base, PacketKind::PreparedCall, callee)
+                        };
+                        stack.slots[base] = parked;
+                        packets.rows.push(Packet {
+                            captured,
+                            site,
+                            anchor: anchor as u16,
+                            kind,
+                        });
+                    }
+                    stack.slots.pop();
+                }
+                Instruction::PutComputed(site) if B::CALLS => {
+                    let [rhs] = *stack.as_slice() else {
+                        return Err(EvalError::InvalidScript.into());
+                    };
+                    if !is_computed_site(site) {
+                        return Err(EvalError::InvalidScript.into());
+                    }
+                    let anchor = stack.slots.len() - 1;
+                    let packet = packets.matching(fence, PacketKind::Form, site, anchor)?;
+                    let key_pos = anchor
+                        .checked_sub(1)
+                        .filter(|&pos| pos >= temps)
+                        .ok_or(EvalError::InvalidScript)?;
+                    let properties = bindings.properties().ok_or(EvalError::InvalidScript)?;
+                    let checked = authenticate_dot(properties, body, site)?;
+                    properties.put_computed(
+                        checked,
+                        packet.captured,
+                        stack.slots[key_pos],
+                        rhs,
+                        source,
+                    )?;
+                    stack.slots[key_pos] = rhs;
+                    stack.slots.pop();
                     packets.rows.pop();
                 }
                 Instruction::Call {
@@ -1335,6 +1433,10 @@ fn dispatch<'code, B: Bindings>(
                 | Instruction::FormDot(_)
                 | Instruction::PutDot(_)
                 | Instruction::PrepareDotCall(_)
+                | Instruction::GetComputed(_)
+                | Instruction::FormComputed(_)
+                | Instruction::PutComputed(_)
+                | Instruction::PrepareComputedCall(_)
                 | Instruction::Return { .. }
                 | Instruction::LoadLocal(_)
                 | Instruction::StoreLocal { .. }

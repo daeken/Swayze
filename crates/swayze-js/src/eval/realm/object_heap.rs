@@ -256,6 +256,7 @@ impl Atom {
 enum Key {
     Atom(Atom),
     Arena(RealmRange),
+    Empty,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -400,6 +401,7 @@ impl Heap {
                         range.get(retained).ok_or(InvalidScript)?.iter().copied(),
                         work,
                     )?,
+                    Key::Empty => key.is_empty(),
                 };
                 if equal {
                     return Ok(Lookup::Found {
@@ -766,6 +768,15 @@ pub(super) struct ReservedEdit<'a> {
 
 impl ReservedEdit<'_> {
     pub(super) fn publish(self, key: Option<RealmRange>, value: StoredValue) {
+        self.publish_with_key(|| Key::Arena(key.expect("reserved insertion key")), value);
+    }
+
+    pub(super) fn publish_empty(self, value: StoredValue) {
+        debug_assert!(self.edit.inserts());
+        self.publish_with_key(|| Key::Empty, value);
+    }
+
+    fn publish_with_key(self, key: impl FnOnce() -> Key, value: StoredValue) {
         let RowEdit {
             heap,
             receiver,
@@ -778,11 +789,7 @@ impl ReservedEdit<'_> {
             heap.rows[usize::from(row.0)].descriptor = descriptor;
         } else {
             commit_rows(&mut heap.rows, std::iter::empty(), self.growth);
-            heap.append_row(
-                receiver,
-                Key::Arena(key.expect("reserved insertion key")),
-                descriptor,
-            );
+            heap.append_row(receiver, key(), descriptor);
         }
     }
 }

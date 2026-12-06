@@ -316,6 +316,12 @@ pub(crate) enum ShortCircuitCondition {
 }
 
 pub(crate) const BARE_CALL: u16 = u16::MAX;
+// Member operands encode the occurrence ordinal, plus the key kind.
+pub(crate) const COMPUTED_SITE: u16 = 1 << 15;
+
+pub(crate) fn is_computed_site(site: u16) -> bool {
+    site & COMPUTED_SITE != 0
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct CatchSlot {
@@ -350,6 +356,10 @@ pub(crate) enum Instruction {
     FormDot(u16),
     PutDot(u16),
     PrepareDotCall(u16),
+    GetComputed(u16),
+    FormComputed(u16),
+    PutComputed(u16),
+    PrepareComputedCall(u16),
     Call {
         start: u32,
         end: u32,
@@ -732,6 +742,8 @@ enum TokenKind {
     Question,
     LengthSuffix,
     DotSuffix(DotName),
+    OpenComputed,
+    CloseComputed,
     Colon,
     Comma,
     Semicolon,
@@ -988,6 +1000,12 @@ impl Lexer<'_> {
                     "catch binding patterns are outside the subset",
                 ));
             }
+            '[' if self.policy == BindingPolicy::Realm
+                && position == TokenPosition::AfterPrimary =>
+            {
+                TokenKind::OpenComputed
+            }
+            ']' if self.policy == BindingPolicy::Realm => TokenKind::CloseComputed,
             _ if is_identifier_start(c) => self.identifier(start, position)?,
             '=' | '!' => self.equals_or_bang(c, start)?,
             '&' | '|' | '^' => self.bitwise_or_logical(c)?,
@@ -1462,7 +1480,10 @@ enum Pending {
     },
     AssignmentGroup(ExpressionAssignment),
     Assignment(ExpressionAssignment),
-    DotAssignment {
+    ComputedKey {
+        base_depth: usize,
+    },
+    PropertyAssignment {
         site: u16,
         rhs_base_depth: usize,
     },
@@ -2197,7 +2218,7 @@ impl Parser<'_> {
                 if position != TokenPosition::AfterPrimary
                     && matches!(
                         token.kind,
-                        TokenKind::LengthSuffix | TokenKind::DotSuffix(_)
+                        TokenKind::LengthSuffix | TokenKind::DotSuffix(_) | TokenKind::OpenComputed
                     ) =>
             {
                 Err(unsupported_token(token.span))
@@ -4024,10 +4045,22 @@ impl Parser<'_> {
                     ) {
                         return Err(Error::malformed(span, "invalid property assignment target"));
                     }
-                    self.patch_dot(site, instruction, Instruction::FormDot(site), span)?;
-                    self.stack_depth -= 1;
+                    let computed = is_computed_site(site);
+                    self.patch_property(
+                        site,
+                        instruction,
+                        if computed {
+                            Instruction::FormComputed(site)
+                        } else {
+                            Instruction::FormDot(site)
+                        },
+                        span,
+                    )?;
+                    // Dot parks only its receiver in a packet. A computed
+                    // assignment keeps its raw key below the RHS in VM slots.
+                    self.stack_depth -= usize::from(!computed);
                     self.open_pending(
-                        Pending::DotAssignment {
+                        Pending::PropertyAssignment {
                             site,
                             rhs_base_depth: self.stack_depth,
                         },
@@ -4110,6 +4143,32 @@ impl Parser<'_> {
                 (false, TokenKind::LengthSuffix) => {
                     reference = None;
                     self.emit(Instruction::StringLength, span)?;
+                }
+                (false, TokenKind::OpenComputed) => {
+                    self.open_pending(
+                        Pending::ComputedKey {
+                            base_depth: self.stack_depth,
+                        },
+                        span,
+                    )?;
+                    reference = None;
+                    needs_operand = true;
+                }
+                (false, TokenKind::CloseComputed) => {
+                    self.reduce_expression(span, &mut reference)?;
+                    let Some((Pending::ComputedKey { base_depth }, open)) = self.pending.pop()
+                    else {
+                        return Err(throw_syntax(span, "unmatched closing bracket"));
+                    };
+                    if self.stack_depth.checked_sub(base_depth) != Some(1) {
+                        return Err(Error::malformed(span, "computed key must leave one result"));
+                    }
+                    self.nesting_depth -= 1;
+                    let site = self.record_computed(open)?;
+                    let instruction = self.instructions.len();
+                    self.emit(Instruction::GetComputed(site), open)?;
+                    reference = Some(DirectReference::Property { site, instruction });
+                    allow_dot = true;
                 }
                 (false, TokenKind::DotSuffix(key)) => {
                     let site = self.record_dot(key, span)?;
@@ -4299,7 +4358,8 @@ impl Parser<'_> {
                         Some((
                             Pending::Group { .. }
                             | Pending::StatementTest
-                            | Pending::Template { .. },
+                            | Pending::Template { .. }
+                            | Pending::ComputedKey { .. },
                             _,
                         )) => {}
                         None if matches!(
@@ -4471,12 +4531,12 @@ impl Parser<'_> {
                     // before any argument. Other callees already have a value.
                     let member = match reference.take() {
                         Some(DirectReference::Property { site, instruction }) => {
-                            self.patch_dot(
-                                site,
-                                instruction,
-                                Instruction::PrepareDotCall(site),
-                                span,
-                            )?;
+                            let prepare = if is_computed_site(site) {
+                                Instruction::PrepareComputedCall(site)
+                            } else {
+                                Instruction::PrepareDotCall(site)
+                            };
+                            self.patch_property(site, instruction, prepare, span)?;
                             site
                         }
                         _ => BARE_CALL,
@@ -4537,6 +4597,7 @@ impl Parser<'_> {
                         | TokenKind::Colon
                         | TokenKind::Comma
                         | TokenKind::Assignment(None)
+                        | TokenKind::OpenComputed
                         | TokenKind::TemplateHead(_)
                         | TokenKind::CloseBrace
                 )
@@ -4555,6 +4616,7 @@ impl Parser<'_> {
         self.reduce_expression(end, &mut reference)?;
         if let Some((pending, _)) = self.pending.last() {
             let message = match pending {
+                Pending::ComputedKey { .. } => "expected ']' after computed property key",
                 Pending::Group { .. }
                 | Pending::StatementTest
                 | Pending::AssignmentGroup(_)
@@ -4765,7 +4827,7 @@ impl Parser<'_> {
                     self.patch_jump(jump, span)?;
                     self.nesting_depth -= 1;
                 }
-                Pending::DotAssignment {
+                Pending::PropertyAssignment {
                     site,
                     rhs_base_depth,
                 } => {
@@ -4776,7 +4838,12 @@ impl Parser<'_> {
                         ));
                     }
                     // Unlike a name assignment, Put does not infer a name.
-                    self.emit(Instruction::PutDot(site), end)?;
+                    let put = if is_computed_site(site) {
+                        Instruction::PutComputed(site)
+                    } else {
+                        Instruction::PutDot(site)
+                    };
+                    self.emit(put, end)?;
                     self.nesting_depth -= 1;
                 }
                 Pending::Assignment(assignment) => {
@@ -4861,6 +4928,10 @@ impl Parser<'_> {
                 (1, 1)
             }
             Instruction::FormDot(_) => (1, 0),
+            Instruction::GetComputed(_)
+            | Instruction::PrepareComputedCall(_)
+            | Instruction::FormComputed(_)
+            | Instruction::PutComputed(_) => (2, 1),
             Instruction::EnterTry { .. }
             | Instruction::LeaveTry { .. }
             | Instruction::EnterCatch { .. }

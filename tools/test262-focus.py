@@ -44,7 +44,8 @@ LIST_KEYS = {'flags', 'features', 'includes', 'locale'}
 TEXT_KEYS = {'description', 'info', 'author', 'es5id', 'es6id'}
 DEFAULT_HARNESS = ('assert.js', 'sta.js')
 ASYNC_HARNESS = 'doneprintHandle.js'
-BUILTIN_ROOTS = ('test/built-ins', 'test/annexB/built-ins', 'test/staging/built-ins',
+STANDARD_ROOT = 'test/built-ins'
+BUILTIN_ROOTS = (STANDARD_ROOT, 'test/annexB/built-ins', 'test/staging/built-ins',
                  'test/staging/sm')
 LANGUAGE_ROOTS = ('test/language', 'test/annexB/language')
 ECMA402 = ('test/intl402/', 'test/staging/intl402/')
@@ -56,7 +57,7 @@ def family(roots, children):
 
 PATHS = {
     'math': family(BUILTIN_ROOTS, 'Math'),
-    'array': family(BUILTIN_ROOTS, 'Array'),
+    'array': family(BUILTIN_ROOTS, 'Array') + tuple(f'{root}Array/' for root in ECMA402),
     'array-iterator-prototype': family(BUILTIN_ROOTS, 'ArrayIteratorPrototype'),
     'iterator': family(BUILTIN_ROOTS, 'Iterator'),
     'object': family(BUILTIN_ROOTS, 'Object') + ('test/staging/sm/object/',),
@@ -97,18 +98,29 @@ PATHS = {
                                                 ('test/staging/sm',), 'generators async-functions '
                                                 'statements/for-of statements/for-await-of'),
 }
-# For-of resource-management cases live in otherwise separate suites.
-EXACT_PATHS = {'language-functions-iteration': (
-    EXCEPTION,
-    'test/language/statements/using/syntax/using-invalid-assignment-statement-body-for-of.js',
-    'test/language/statements/await-using/initializer-Symbol.asyncDispose-called-at-end-of-each-iteration-of-forofstatement.js',
-    'test/language/statements/await-using/initializer-Symbol.dispose-called-at-end-of-each-iteration-of-forofstatement.js',
-    'test/language/statements/await-using/syntax/await-using-invalid-assignment-statement-body-for-of.js',
-    'test/language/statements/await-using/syntax/await-using-valid-for-await-using-of-of.js',
-)}
+EXACT_PATHS = {
+    'language-object-class-prototype': ('test/staging/sm/extensions/array-inherited-__proto__.js',),
+    'language-destructuring': ('test/language/statements/for/head-let-destructuring.js',),
+    # For-of resource-management cases live in otherwise separate suites.
+    'language-functions-iteration': (
+        EXCEPTION,
+        'test/staging/explicit-resource-management/await-using-in-for-of-statement.js',
+        'test/language/statements/using/syntax/using-invalid-assignment-statement-body-for-of.js',
+        'test/language/statements/await-using/initializer-Symbol.asyncDispose-called-at-end-of-each-iteration-of-forofstatement.js',
+        'test/language/statements/await-using/initializer-Symbol.dispose-called-at-end-of-each-iteration-of-forofstatement.js',
+        'test/language/statements/await-using/syntax/await-using-invalid-assignment-statement-body-for-of.js',
+        'test/language/statements/await-using/syntax/await-using-valid-for-await-using-of-of.js',
+    ),
+}
 # Whole intrinsic directories with this suffix, discovered from the pinned
 # Git tree paths. A filename with this suffix is not a directory.
-ITERATOR_DIR = re.compile(r'^test/built-ins/([^/]*IteratorPrototype)/')
+ITERATOR_ROOTS = BUILTIN_ROOTS + tuple(root.rstrip('/') for root in ECMA402)
+ITERATOR_DIR = re.compile(r'^(?:' + '|'.join(map(re.escape, ITERATOR_ROOTS)) + r')/[^/]*IteratorPrototype/')
+STAGING_DSTR = re.compile(r'^test/staging/sm/expressions/destructuring-(?:array|object)-[^/]+\.js\Z')
+DIRECT_GROUPS = {
+    'primary': ('math', 'array', 'iterator', 'iterator-prototypes'),
+    'companion': ('object', 'function'),
+}
 # dstr/destructuring directories nested in language declarations, parameters,
 # catch bindings, etc. Select exact components, not arbitrary name substrings.
 DSTR_COMPONENTS = ('dstr', 'destructuring')
@@ -144,7 +156,8 @@ FEATURES = {
 }
 ESIDS = {
     'iterator': ('sec-@@iterator sec-getiterator sec-iteratorclose sec-createasyncfromsynciterator '
-                 'sec-asynciteratorclose sec-asyncfromsynciteratorcontinuation'),
+                 'sec-asynciteratorclose sec-asyncfromsynciteratorcontinuation '
+                 'sec-%segmentsprototype%-@@iterator'),
     'language-array-spread-call-new': ('sec-argument-lists-runtime-semantics-argumentlistevaluation '
                                       'sec-new-operator sec-new-operator-runtime-semantics-evaluation '
                                       'sec-function-calls-runtime-semantics-evaluation prod-SuperCall'),
@@ -168,19 +181,25 @@ BOUNDARY_NOTES = (
     'path-name hints and the full outside complement are emitted for review, not semantic proof.',
     'Math does not automatically include Number, BigInt, arithmetic operators, or numeric conversions. '
     'Iterator does not automatically include whole Map, Set, String, RegExp, Promise, or Atomics suites.',
-    'Annex B and staging are not filtered out. ECMA-402 matches are not filtered out; '
-    'they are marked as a separate dependency.',
+    'Annex B and staging are not filtered out. ECMA-402 is a separate capability gap: the pin '
+    'calls for skipping these tests on non-402 implementations, but they remain in this goal.',
+    'The direct suite is a checkpoint within the focus. It uses named suite paths only; '
+    'language cases, exact cross-suite paths and metadata tags do not contribute to it.',
     'Fixtures are never standalone variants. No import/dependency graph or JS $262 call-site analysis '
     'is performed; same-directory module fixtures and host APIs may add requirements.',
     'Test262 package version is not an ECMAScript edition. features.txt gives pinned proposed/standard/host '
     'classes, not minimum editions or evidence that any engine implements a feature.',
     'Each unmodified non-module Script variant is labeled script-as-is (default/noStrict) or script-raw; '
     'its body may itself choose strict mode. raw+module is one unchanged module, not a Script.',
-    'Async, negative phase/type, harness includes, locale and host conditions are requirements, '
-    'not runnable predictions or additional variants. No stage/edition/support filter was applied.',
-    'A 100% result for this exact union needs a standard harness/host and variant-aware runner. '
-    'Proposal support and newer standard features (e.g. Math.sumPrecise, Iterator helpers, '
-    'resizable buffers) are part of the denominator; the existing reviewed slice is not that runner.',
+    'Metadata flags and includes are nominal declarations, not instructions to run setup for every phase. '
+    'Capability tags are scope annotations; phase_prerequisites are not evidence of supplied support.',
+    'A future runner must record the actual observed phase, not copy expected_phase. A negative '
+    'requires a typed error from the test at that phase; earlier-phase, baseline setup, unsupported '
+    'syntax and untyped parser failures get no credit. Never evaluate parse or resolution negatives, '
+    'including poison. Executable raw skips harness files, not the pinned host ABI.',
+    'A 100% result needs a standard harness/host and variant-aware runner; the existing reviewed '
+    'slice is not that runner. Iterator helpers are ES2025; resizable buffers are ES2024. '
+    'Proposal and later-edition cases remain in the denominator; there is no automatic version carve-out.',
 )
 
 
@@ -415,6 +434,8 @@ def classify(path, facts):
     iterator = ITERATOR_DIR.match(path)
     if iterator:
         matched['iterator-prototypes'].append(f'prefix:{iterator[0]}')
+    if STAGING_DSTR.fullmatch(path):
+        matched['language-destructuring'].append('filename-family:staging-sm-destructuring-array-or-object')
     for root in LANGUAGE_ROOTS:
         if path.startswith(root + '/'):
             for part in sorted(set(path.split('/')[2:-1]) & set(DSTR_COMPONENTS)):
@@ -435,6 +456,44 @@ def variant_modes(flags):
             ['script-strict-prefix'] if 'noStrict' not in flags else [])
 
 
+def direct_suite(reasons):
+    matches = [(group, suite, reason.removeprefix('prefix:'))
+               for group, suites in DIRECT_GROUPS.items() for suite in suites
+               for reason in reasons.get(suite, ()) if reason.startswith('prefix:')]
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise ValueError('overlapping direct suite prefixes')
+    group, suite, prefix = matches[0]
+    root = 'standard' if prefix.startswith(STANDARD_ROOT + '/') else 'augmented'
+    return {'group': group, 'suite': suite, 'prefix': prefix, 'root_partition': root}
+
+
+def protocol(facts):
+    flags = facts['flags']
+    negative = facts['negative']
+    phase = negative['phase'] if negative else 'runtime'
+    # Stages describe required capabilities, not a runner schedule. Only the
+    # harness list fixes evaluation order; setup must precede test evaluation.
+    steps = ['fresh-realm-with-required-host'] if phase == 'runtime' else []
+    steps.append('parse-and-check-early-errors')
+    if 'module' in flags and phase != 'parse':
+        steps.append('load-and-link-modules')
+    setup = []
+    if phase == 'runtime':
+        if 'raw' not in flags:
+            setup.extend(DEFAULT_HARNESS)
+            if 'async' in flags:
+                setup.append(ASYNC_HARNESS)
+            setup.extend(facts['includes'])
+            steps.append('evaluate-harness-before-test')
+        steps.append('evaluate-test')
+        if 'async' in flags:
+            steps.append('observe-async-completion')
+    return phase, {'stages': steps, 'harness_evaluation_order': setup,
+                   'expected_error_type': negative['type'] if negative else None}
+
+
 def record(mode, obj_kind, oid, path, load_blob, registry, harness):
     kind = kind_of(mode, obj_kind, path)
     facts, issues = ({}, ['unknown-tree-entry'] if kind == 'unknown' else [])
@@ -443,26 +502,21 @@ def record(mode, obj_kind, oid, path, load_blob, registry, harness):
     reasons = classify(path, facts)
     state = 'included' if reasons else 'unresolved' if issues else 'outside'
     flags = facts.get('flags') or ()
-    requirements = []
+    phase, prerequisites = None, None
+    capabilities = ['ECMA-402'] if path.startswith(ECMA402) else []
     if kind.startswith('test-') and not issues:
-        if 'raw' not in flags:
-            requirements.append('default-harness')
-        if 'async' in flags:
-            requirements.append('async-completion')
-        if 'module' in flags:
-            requirements.append('module-loader')
+        phase, prerequisites = protocol(facts)
         if facts.get('locale'):
-            requirements.append('locale')
-        requirements.extend(flag for flag in flags if flag.startswith('CanBlock'))
-        requirements.extend(f'{registry[tag]}:{tag}' for tag in facts.get('features') or ()
+            capabilities.append('locale')
+        capabilities.extend(flag for flag in flags if flag.startswith('CanBlock'))
+        capabilities.extend(f'{registry[tag]}:{tag}' for tag in facts.get('features') or ()
                             if registry.get(tag) in {'proposed', 'host'})
-        if path.startswith(ECMA402):
-            requirements.append('ECMA-402')
     return {
         'path': path, 'oid': oid, 'mode': mode, 'kind': kind, 'selection': state,
         'reasons': reasons, 'metadata': facts or None, 'issues': issues,
         'variants': (None if issues else variant_modes(flags) if kind.startswith('test-') else []),
-        'requirements': sorted(requirements),
+        'direct_suite': direct_suite(reasons), 'expected_phase': phase,
+        'phase_prerequisites': prerequisites, 'capability_requirements': sorted(capabilities),
         'boundary_hint': state != 'included' and bool(BOUNDARY_HINT.search(path.removeprefix('test/'))),
     }
 
@@ -493,7 +547,9 @@ def tally(rows, detailed=True):
                 ('flags', facts.get('flags') or ()),
                 ('features', facts.get('features') or ()),
                 ('harness_includes', facts.get('includes') or ()),
-                ('requirements', row['requirements']),
+                ('capability_requirements', row['capability_requirements']),
+                ('expected_phase', (row['expected_phase'],) if row['expected_phase'] else ()),
+                ('phase_stages', (row['phase_prerequisites'] or {}).get('stages', ())),
                 ('expectation', ((f"negative:{facts['negative']['phase']}:{facts['negative']['type']}",)
                                  if facts.get('negative') else ('positive',) if variants is not None else ())),
             ):
@@ -504,7 +560,27 @@ def tally(rows, detailed=True):
 
 
 def is_path_reason(reason):
-    return reason.startswith(('prefix:', 'path:', 'directory-component:'))
+    return reason.startswith(('prefix:', 'path:', 'directory-component:', 'filename-family:'))
+
+
+def summarize_direct(focus):
+    groups = {'primary': [], 'companion': [], 'combined': []}
+    by_suite = defaultdict(list)
+    for row in focus:
+        direct = row['direct_suite']
+        if direct:
+            groups[direct['group']].append(row)
+            groups['combined'].append(row)
+            by_suite[direct['suite']].append(row)
+
+    def partition(group):
+        return {'all_direct': tally(group, detailed=False), **{
+            root: tally((row for row in group if row['direct_suite']['root_partition'] == root), detailed=False)
+            for root in ('standard', 'augmented')
+        }}
+
+    return {**{name: partition(group) for name, group in groups.items()},
+            'by_suite': {name: partition(group) for name, group in by_suite.items()}}
 
 
 def summarize(rows):
@@ -532,6 +608,7 @@ def summarize(rows):
     return {
         'corpus': tally(rows),
         'focus_union': tally(focus),
+        'direct_suites': summarize_direct(focus),
         'focus_path_union': tally(path_matches, detailed=False),
         'focus_metadata_only_union': tally(metadata_only, detailed=False),
         'focus_core_or_language_union': tally(core_or_language, detailed=False),
@@ -590,13 +667,15 @@ def inventory(root):
     if by_path[EXCEPTION]['kind'] != 'test-reviewed-filename':
         raise ValueError('stale pinned filename exception')
     summary = {
-        'schema': 'test262-focus-v1', 'base': BASE, 'test262_pin': PIN,
+        'schema': 'test262-focus-v2', 'base': BASE, 'test262_pin': PIN,
         'test262_package_version': package['version'], 'metadata_source_blobs': sources,
         'pinned_feature_classes': registry,
-        'harness_order': {'default': DEFAULT_HARNESS, 'async_append': ASYNC_HARNESS,
-                          'then': 'metadata.includes (preserve order)', 'raw': []},
+        'evaluation_harness_order': {'default': DEFAULT_HARNESS, 'async_append': ASYNC_HARNESS,
+                                     'then': 'metadata.includes (preserve order)', 'raw': []},
         'selector': {
             'path_prefixes': PATHS, 'exact_paths': EXACT_PATHS,
+            'direct_groups': DIRECT_GROUPS, 'direct_standard_root': STANDARD_ROOT + '/',
+            'staging_destructuring_pattern': STAGING_DSTR.pattern,
             'iterator_prototype_pattern': ITERATOR_DIR.pattern,
             'iterator_prototype_prefixes': sorted({reason.removeprefix('prefix:') for row in rows
                                                     for reason in row['reasons'].get('iterator-prototypes', [])}),
@@ -629,13 +708,36 @@ def self_test():
     facts = data['metadata']
     assert data['variants'] == ['module'] and facts['negative'] == {'phase': 'resolution', 'type': 'SyntaxError'}
     assert facts['includes'] == ['b.js', 'a.js']
-    for phase in ('parse', 'runtime'):
-        negative = case('built-ins/Math/x.js', f'negative:\n  phase: {phase}\n  type: TypeError')
-        assert negative['metadata']['negative'] == {'phase': phase, 'type': 'TypeError'}
-        assert len(negative['variants']) == 2
+    assert data['expected_phase'] == 'resolution'
+    assert data['phase_prerequisites'] == {
+        'stages': ['parse-and-check-early-errors', 'load-and-link-modules'],
+        'harness_evaluation_order': [], 'expected_error_type': 'SyntaxError',
+    }
+    assert data['capability_requirements'] == ['proposed:Iterator.prototype.join']
+    parse = case('built-ins/Math/x.js', 'flags: [module, async]\nincludes: [a.js]\n'
+                 'negative:\n  phase: parse\n  type: SyntaxError')
+    assert parse['expected_phase'] == 'parse' and parse['metadata']['includes'] == ['a.js']
+    assert parse['phase_prerequisites'] == {
+        'stages': ['parse-and-check-early-errors'],
+        'harness_evaluation_order': [], 'expected_error_type': 'SyntaxError',
+    }
+    runtime = case('built-ins/Math/x.js', 'flags: [async]\nincludes: [b.js, a.js]\n'
+                   'negative:\n  phase: runtime\n  type: TypeError')
+    assert runtime['expected_phase'] == 'runtime' and len(runtime['variants']) == 2
+    assert runtime['phase_prerequisites'] == {
+        'stages': ['fresh-realm-with-required-host', 'parse-and-check-early-errors',
+                   'evaluate-harness-before-test', 'evaluate-test', 'observe-async-completion'],
+        'harness_evaluation_order': ['assert.js', 'sta.js', 'doneprintHandle.js', 'b.js', 'a.js'],
+        'expected_error_type': 'TypeError',
+    }
+    raw = case('built-ins/Array/x.js', 'flags: [module, raw]')
+    assert raw['expected_phase'] == 'runtime'
+    assert raw['phase_prerequisites'] == {
+        'stages': ['fresh-realm-with-required-host', 'parse-and-check-early-errors',
+                   'load-and-link-modules', 'evaluate-test'],
+        'harness_evaluation_order': [], 'expected_error_type': None,
+    }
     assert set(data['reasons']) == {'array-iterator-prototype', 'iterator', 'iterator-prototypes', 'related-symbol'}
-    assert data['requirements'] == ['async-completion', 'default-harness', 'module-loader',
-                                     'proposed:Iterator.prototype.join']
     assert set(case('built-ins/SetIteratorPrototype/x.js')['reasons']) == {'iterator-prototypes'}
     assert set(case('built-ins/TypedArray/x.js')['reasons']) == {'related-buffers'}
     assert case('built-ins/ArrayLike/x.js')['selection'] == 'outside'
@@ -645,10 +747,37 @@ def self_test():
     assert case('other/x.js', 'esid: sec-getiterator')['reasons'] == {'iterator': ['esid:sec-getiterator']}
     assert case('other/x.js', 'esid: sec-getiterator-more')['selection'] == 'outside'
     assert case('other/x.js', 'description: |\n  features: [for-of]')['selection'] == 'outside'
-    assert case('intl402/x.js', 'features: [for-of]')['requirements'] == ['ECMA-402', 'default-harness']
+    intl = case('intl402/Array/prototype/local.js')
+    assert intl['capability_requirements'] == ['ECMA-402']
+    assert intl['direct_suite'] == {'group': 'primary', 'suite': 'array',
+                                   'prefix': 'test/intl402/Array/', 'root_partition': 'augmented'}
+    assert case('intl402/x.js', 'features: [for-of]')['direct_suite'] is None
+    segments = case('intl402/Segmenter/prototype/segment/nested-next.js',
+                    'esid: sec-%segmentsprototype%-@@iterator')
+    assert segments['reasons'] == {'iterator': ['esid:sec-%segmentsprototype%-@@iterator']}
+    assert segments['direct_suite'] is None and segments['capability_requirements'] == ['ECMA-402']
+    assert case('intl402/Segmenter/x.js', 'esid: sec-%segmentsprototype%-@@iterator-extra')['selection'] == 'outside'
+    assert case('intl402/ArrayLike/x.js')['selection'] == 'outside'
+    assert case('staging/sm/expressions/destructuring-array-default-class.js')['selection'] == 'included'
+    assert case('staging/sm/expressions/destructuring-object-__proto__-1.js')['selection'] == 'included'
+    assert case('staging/sm/expressions/destructuring-other-x.js')['selection'] == 'outside'
+    assert case('staging/sm/expressions/destructuring-object-x/more.js')['selection'] == 'outside'
+    for category, paths in EXACT_PATHS.items():
+        for path in paths:
+            exact = case(path.removeprefix('test/'))
+            assert exact['reasons'] == {category: [f'path:{path}']} and exact['direct_suite'] is None
+    assert data['direct_suite']['suite'] == 'iterator-prototypes'
+    direct = summarize([data, intl, case('annexB/built-ins/Function/x.js'),
+                        case('other/x.js', 'features: [Symbol.iterator]')])['direct_suites']
+    assert direct['primary']['all_direct']['test_files'] == 2
+    assert direct['primary']['standard']['variants_known'] == 1
+    assert direct['primary']['augmented']['variants_known'] == 2
+    assert direct['companion']['augmented']['test_files'] == 1
+    assert direct['combined']['all_direct']['variants_known'] == 5
     assert case(EXCEPTION.removeprefix('test/'))['kind'] == 'test-reviewed-filename'
     fixture = case('language/statements/for-of/a_FIXTURE.wasm', 'unknown-field: ignored')
     assert (fixture['kind'], fixture['selection'], fixture['variants']) == ('fixture-other', 'included', [])
+    assert fixture['expected_phase'] is None and fixture['phase_prerequisites'] is None
     unknown = case('built-ins/Math/symlink.js', mode='120000')
     assert (unknown['kind'], unknown['selection'], unknown['variants']) == ('unknown', 'included', None)
     for content, issue in (
